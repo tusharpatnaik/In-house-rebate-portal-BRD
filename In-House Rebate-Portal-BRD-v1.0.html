@@ -1,0 +1,1243 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>TOT Portal – BRD v1.0</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Arial,Helvetica,sans-serif;background:#f1f5f9;color:#1e293b;font-size:14px}
+
+/* ── TOP BAR ── */
+#topbar{background:#0f172a;padding:10px 24px;display:flex;align-items:center;justify-content:space-between}
+.logo{display:flex;align-items:center;gap:10px}
+.logo-ic{width:32px;height:32px;background:#3b82f6;border-radius:7px;display:flex;align-items:center;justify-content:center;font-weight:900;color:#fff;font-size:15px}
+.logo-tx p{color:#fff;font-weight:700;font-size:13px}
+.logo-tx span{color:#64748b;font-size:11px}
+.top-btns{display:flex;gap:8px;align-items:center}
+.btn-dl{background:#3b82f6;color:#fff;border:none;padding:8px 16px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer}
+.btn-pr{background:transparent;color:#94a3b8;border:1px solid #334155;padding:8px 14px;border-radius:7px;font-size:12px;cursor:pointer}
+.badge-conf{background:#dc2626;color:#fff;font-size:10px;font-weight:700;padding:3px 9px;border-radius:20px}
+
+/* ── NAV TABS ── */
+#nav{background:#1e293b;padding:0 24px;display:flex;border-bottom:1px solid #334155}
+.ntab{padding:11px 18px;font-size:12px;font-weight:600;color:#64748b;cursor:pointer;border-bottom:3px solid transparent;white-space:nowrap}
+.ntab:hover{color:#cbd5e1}
+.ntab.on{color:#60a5fa;border-bottom-color:#3b82f6}
+
+/* ── PAGES ── */
+.pg{display:none;padding:22px 24px 60px;max-width:1100px;margin:0 auto}
+.pg.on{display:block}
+
+/* ── COVER ── */
+.cover{background:linear-gradient(135deg,#0f172a,#1e3a5f 60%,#1e293b);border-radius:12px;padding:40px;margin-bottom:20px;overflow:hidden;position:relative}
+.cover::before{content:'';position:absolute;top:-40px;right:-40px;width:220px;height:220px;border-radius:50%;background:rgba(99,102,241,.12)}
+.cvbadge{display:inline-block;background:rgba(99,102,241,.2);border:1px solid rgba(99,102,241,.4);color:#a5b4fc;padding:4px 12px;border-radius:20px;font-size:11px;font-weight:700;margin-bottom:14px}
+.cover h1{color:#fff;font-size:28px;font-weight:900;line-height:1.2;margin-bottom:8px}
+.cover h1 span{color:#60a5fa}
+.cover .sub{color:#94a3b8;font-size:14px;margin-bottom:20px}
+.cvmeta{display:flex;gap:14px;flex-wrap:wrap}
+.cvm{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09);border-radius:8px;padding:10px 14px}
+.cvm .lbl{color:#64748b;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px}
+.cvm .val{color:#e2e8f0;font-size:12px;font-weight:700;margin-top:2px}
+.cvkpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:18px}
+.kpi{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:12px;text-align:center}
+.kpi .n{color:#60a5fa;font-size:20px;font-weight:900}
+.kpi .l{color:#64748b;font-size:10px;margin-top:2px}
+
+/* ── BRD SECTIONS ── */
+.sec{background:#fff;border-radius:10px;border:1px solid #e2e8f0;margin-bottom:14px;overflow:hidden}
+.sch{background:linear-gradient(90deg,#0f172a,#1e3a5f);padding:13px 20px;display:flex;align-items:center;gap:9px;cursor:pointer;user-select:none}
+.sn{background:rgba(99,102,241,.3);color:#a5b4fc;font-size:10px;font-weight:700;width:22px;height:22px;border-radius:5px;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.sch h2{color:#fff;font-size:13px;font-weight:700;flex:1}
+.chev{color:#64748b;font-size:13px;transition:transform .3s}
+.sch.op .chev{transform:rotate(180deg)}
+.sb2{padding:18px 20px;display:none}
+.sb2.op{display:block}
+
+/* ── TABLES ── */
+table{width:100%;border-collapse:collapse;font-size:12px}
+thead tr{background:#f8fafc}
+th{text-align:left;padding:9px 11px;font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:.3px;border-bottom:2px solid #e2e8f0}
+td{padding:9px 11px;border-bottom:1px solid #f1f5f9;color:#374151;vertical-align:top}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:#f8fafc}
+
+/* ── BADGES ── */
+.b{display:inline-flex;padding:2px 8px;border-radius:20px;font-size:10px;font-weight:700}
+.b-bl{background:#dbeafe;color:#1d4ed8}.b-pu{background:#ede9fe;color:#5b21b6}
+.b-gr{background:#d1fae5;color:#065f46}.b-or{background:#fed7aa;color:#9a3412}
+.b-re{background:#fee2e2;color:#991b1b}.b-gy{background:#f1f5f9;color:#475569}
+.b-te{background:#ccfbf1;color:#0f766e}
+
+/* ── CARDS ── */
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:11px;margin-bottom:14px}
+.card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:13px}
+.card h4{font-size:12px;font-weight:700;margin-bottom:5px}
+.card p{font-size:11px;color:#64748b;line-height:1.5}
+.ibox{border-left:4px solid #3b82f6;background:#eff6ff;padding:11px 15px;border-radius:0 7px 7px 0;margin-bottom:13px}
+.ibox.warn{border-color:#f59e0b;background:#fffbeb}
+.ibox.ok{border-color:#10b981;background:#ecfdf5}
+.ibox p{font-size:12px;color:#1e293b;line-height:1.6}
+
+/* ── FLOW ── */
+.fstep{display:flex;gap:11px;align-items:flex-start;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:11px 13px;margin-bottom:7px}
+.fn{width:24px;height:24px;background:#3b82f6;border-radius:50%;color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.fc h4{font-size:12px;font-weight:700;margin-bottom:1px}
+.fc p{font-size:11px;color:#64748b}
+.fsys{margin-left:auto;background:#fff;border:1px solid #e2e8f0;padding:2px 8px;border-radius:20px;font-size:10px;color:#64748b;white-space:nowrap;align-self:center}
+
+/* ── SCOPE ── */
+.sgrid{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+.sbox{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden}
+.sbh{padding:8px 13px;font-size:11px;font-weight:700}
+.sbh.pu{background:#d1fae5;color:#065f46}.sbh.sa{background:#ede9fe;color:#5b21b6}
+.si{display:flex;gap:7px;padding:7px 13px;border-top:1px solid #e2e8f0;font-size:11px;color:#374151}
+.si::before{content:"▸";color:#6366f1;flex-shrink:0}
+
+/* ── TIMELINE ── */
+.tl{position:relative;padding-left:20px}
+.tl::before{content:'';position:absolute;left:5px;top:5px;bottom:5px;width:2px;background:#e2e8f0}
+.tli{position:relative;margin-bottom:16px}
+.tld{position:absolute;left:-17px;top:3px;width:12px;height:12px;background:#3b82f6;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 2px #e2e8f0}
+.tli h4{font-size:12px;font-weight:700;margin-bottom:2px}
+.tli p{font-size:11px;color:#64748b;line-height:1.5}
+.tltag{display:inline-block;background:#eff6ff;color:#3b82f6;font-size:10px;font-weight:700;padding:2px 7px;border-radius:20px;margin-bottom:4px}
+
+/* ── NFR ── */
+.nfrgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.nfri{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px}
+.nfri .nid{font-size:10px;font-weight:700;color:#3b82f6;margin-bottom:2px;font-family:monospace}
+.nfri h4{font-size:11px;font-weight:700;margin-bottom:2px}
+.nfri p{font-size:11px;color:#64748b}
+
+/* ── SIGN-OFF ── */
+.sline{border-bottom:1px solid #cbd5e1;min-width:150px;margin-top:18px;height:1px}
+
+/* ────────────────────────────────
+   AGREEMENT UI
+──────────────────────────────── */
+.toolbar{display:flex;gap:9px;margin-bottom:16px;flex-wrap:wrap;align-items:center}
+.toolbar input,.toolbar select{border:1px solid #e2e8f0;border-radius:7px;padding:8px 11px;font-size:12px;outline:none;background:#fff}
+.toolbar input{flex:1;min-width:180px}
+.toolbar input:focus,.toolbar select:focus{border-color:#3b82f6}
+.btn-new{background:#3b82f6;color:#fff;border:none;padding:9px 18px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap}
+
+.atbl{width:100%;border-collapse:collapse;font-size:12px;background:#fff;border-radius:10px;overflow:hidden;border:1px solid #e2e8f0}
+.atbl th{text-align:left;padding:10px 12px;font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;background:#f8fafc;border-bottom:2px solid #e2e8f0}
+.atbl td{padding:10px 12px;border-bottom:1px solid #f1f5f9;vertical-align:middle}
+.atbl tr:last-child td{border-bottom:none}
+.atbl tr:hover td{background:#f8faff}
+.be{font-size:11px;color:#3b82f6;border:1px solid #bfdbfe;background:#eff6ff;padding:4px 10px;border-radius:5px;cursor:pointer;font-weight:700;margin-right:3px}
+.bv{font-size:11px;color:#6366f1;border:1px solid #c7d2fe;background:#eef2ff;padding:4px 10px;border-radius:5px;cursor:pointer;font-weight:700}
+
+/* Form */
+.fpanel{background:#fff;border-radius:12px;border:1px solid #e2e8f0;box-shadow:0 4px 18px rgba(0,0,0,.07);overflow:hidden}
+.fphdr{background:linear-gradient(135deg,#0f172a,#1e3a5f);padding:18px 26px;display:flex;align-items:center;justify-content:space-between}
+.fphdr h2{color:#fff;font-size:15px;font-weight:800}
+.fphdr p{color:#94a3b8;font-size:11px;margin-top:2px}
+.aid{font-family:monospace;font-size:13px;color:#60a5fa;font-weight:700}
+.steps{display:flex;background:#f8fafc;border-bottom:1px solid #e2e8f0;padding:0 24px}
+.step{display:flex;align-items:center;gap:7px;padding:12px 14px 12px 0;cursor:pointer}
+.step::after{content:"›";color:#cbd5e1;font-size:16px;margin-left:12px}
+.step:last-child::after{display:none}
+.snum{width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;flex-shrink:0}
+.snum.don{background:#10b981;color:#fff}
+.snum.act{background:#3b82f6;color:#fff}
+.snum.pen{background:#e2e8f0;color:#94a3b8}
+.slbl{font-size:11px;font-weight:600;color:#64748b}
+.step.on .slbl{color:#1e293b}
+
+.fbody{padding:24px}
+.fsec-title{font-size:10px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:.5px;margin-bottom:12px;padding-bottom:7px;border-bottom:1px solid #f1f5f9}
+.fg{display:grid;gap:12px}
+.fg2{grid-template-columns:1fr 1fr}
+.fg3{grid-template-columns:1fr 1fr 1fr}
+.ff label{display:block;font-size:11px;font-weight:600;color:#64748b;margin-bottom:4px}
+.ff .req{color:#ef4444}
+.ff input,.ff select,.ff textarea{width:100%;border:1px solid #e2e8f0;border-radius:7px;padding:8px 11px;font-size:12px;outline:none;font-family:inherit}
+.ff input:focus,.ff select:focus,.ff textarea:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.1)}
+.ff textarea{resize:vertical;min-height:65px}
+.fhint{font-size:10px;color:#94a3b8;margin-top:3px}
+.fbox{background:#f8fafc;border:1px solid #e2e8f0;border-left:3px solid #6366f1;padding:9px 12px;border-radius:0 7px 7px 0;font-size:11px;color:#64748b;margin-top:9px;font-family:monospace}
+
+/* Slab */
+.slabwrap{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;margin-top:12px}
+.slabhdr{display:flex;align-items:center;justify-content:space-between;padding:9px 14px;background:#f1f5f9;border-bottom:1px solid #e2e8f0}
+.slabhdr span{font-size:11px;font-weight:700;color:#475569}
+.btn-as{background:#3b82f6;color:#fff;border:none;padding:5px 11px;border-radius:5px;font-size:11px;font-weight:700;cursor:pointer}
+.srow{display:grid;grid-template-columns:26px 1fr 1fr 1fr 110px 28px;gap:7px;padding:6px 14px;align-items:center;border-top:1px solid #f1f5f9}
+.srow input,.srow select{border:1px solid #e2e8f0;border-radius:5px;padding:5px 7px;font-size:11px;width:100%;outline:none}
+.srow input:focus,.srow select:focus{border-color:#3b82f6}
+.snm{width:22px;height:22px;background:#e2e8f0;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:#64748b}
+.brm{background:none;border:none;color:#fca5a5;font-size:16px;cursor:pointer;padding:0;line-height:1}
+.brm:hover{color:#ef4444}
+
+/* Approval flow */
+.apflow{display:flex;align-items:center;gap:0;margin:12px 0}
+.apn{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:11px 14px;text-align:center;flex:1}
+.apn h4{font-size:11px;font-weight:700;margin-bottom:2px}
+.apn p{font-size:10px;color:#64748b}
+.apa{color:#cbd5e1;font-size:18px;padding:0 6px}
+
+/* Form footer */
+.ffooter{display:flex;gap:9px;justify-content:flex-end;padding:16px 24px;background:#f8fafc;border-top:1px solid #e2e8f0}
+.btn-ca{background:#fff;border:1px solid #e2e8f0;color:#64748b;padding:8px 18px;border-radius:7px;font-size:12px;cursor:pointer;font-weight:600}
+.btn-dr{background:#f8fafc;border:1px solid #cbd5e1;color:#475569;padding:8px 18px;border-radius:7px;font-size:12px;cursor:pointer;font-weight:600}
+.btn-sb{background:#3b82f6;color:#fff;border:none;padding:8px 22px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer}
+
+/* Changelog */
+.clrow{display:flex;gap:12px;padding:11px 14px;border-bottom:1px solid #f1f5f9;font-size:11px;align-items:flex-start}
+.clrow:last-child{border-bottom:none}
+.cldot{width:8px;height:8px;border-radius:50%;margin-top:3px;flex-shrink:0}
+.cldot.g{background:#10b981}.cldot.b{background:#3b82f6}.cldot.o{background:#f59e0b}
+.clm{flex:1}.clm strong{color:#1e293b}.clm span{color:#64748b}
+.clt{color:#94a3b8;font-size:10px;white-space:nowrap}
+
+/* Toast */
+#toast{position:fixed;bottom:20px;right:20px;background:#1e293b;color:#fff;padding:11px 18px;border-radius:9px;font-size:12px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.3);z-index:9999;display:none}
+
+/* Footer */
+.footer{text-align:center;padding:18px;color:#94a3b8;font-size:10px}
+
+@media print{
+  #topbar,#nav,#toast{display:none!important}
+  body{background:#fff}
+  .pg{display:block!important;padding:0;max-width:100%}
+  .sb2{display:block!important}
+  .fpanel{box-shadow:none}
+  .sec{page-break-inside:avoid}
+}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<!-- TOP BAR -->
+<div id="topbar">
+  <div class="logo">
+    <div class="logo-ic">T</div>
+    <div class="logo-tx"><p>TOT Portal – Rebate Management System</p><span>BRD v1.0 + Agreement UI · Confidential · March 2026</span></div>
+  </div>
+  <div class="top-btns">
+    <span class="badge-conf">CONFIDENTIAL</span>
+    <button class="btn-pr" onclick="window.print()">🖨 Print/PDF</button>
+    <button class="btn-dl" onclick="dlFile()">⬇ Download</button>
+  </div>
+</div>
+
+<!-- NAV -->
+<div id="nav">
+  <div class="ntab on" onclick="goPg('p-brd',this)">📄 BRD Document</div>
+  <div class="ntab" onclick="goPg('p-list',this)">📋 Agreement List</div>
+  <div class="ntab" onclick="goPg('p-create',this);initCreate()">➕ Create Agreement</div>
+  <div class="ntab" onclick="goPg('p-change',this)">✏️ Change Agreement</div>
+  <div class="ntab" onclick="goPg('p-log',this)">🕓 Change Log</div>
+</div>
+
+<!-- ═══════════════════════════════════════
+     PAGE 1 – BRD
+═══════════════════════════════════════ -->
+<div id="p-brd" class="pg on">
+
+<div class="cover">
+  <div class="cvbadge">📄 Business Requirements Document</div>
+  <h1>In-House <span>Rebate Management</span><br>System – TOT Portal</h1>
+  <p class="sub">Replacing Vistex-Based Rebate Processing with Databricks + SAP Integration</p>
+  <div class="cvmeta">
+    <div class="cvm"><div class="lbl">Version</div><div class="val">v1.0 Draft</div></div>
+    <div class="cvm"><div class="lbl">Status</div><div class="val">🟢 For Review</div></div>
+    <div class="cvm"><div class="lbl">Date</div><div class="val">March 2026</div></div>
+    <div class="cvm"><div class="lbl">Classification</div><div class="val">🔴 Confidential</div></div>
+  </div>
+  <div class="cvkpis">
+    <div class="kpi"><div class="n">17</div><div class="l">Agreement Types</div></div>
+    <div class="kpi"><div class="n">10K+</div><div class="l">Active Agreements</div></div>
+    <div class="kpi"><div class="n">50M+</div><div class="l">GRN Lines/Year</div></div>
+    <div class="kpi"><div class="n">7 Yrs</div><div class="l">Data Retention</div></div>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch op" onclick="tog(this)"><div class="sn">01</div><h2>Executive Summary</h2><span class="chev">▼</span></div>
+  <div class="sb2 op">
+    <div class="ibox"><p><strong>Objective:</strong> Replace Vistex-based rebate processing with an in-house TOT Portal backed by Databricks for calculation and SAP for settlement — eliminating third-party licensing costs, improving transparency, and giving Finance and Merchandising full control.</p></div>
+    <div class="cards">
+      <div class="card"><h4>💰 Cost Savings</h4><p>Eliminate Vistex licensing fees and 3rd-party dependency for configuration and support.</p></div>
+      <div class="card"><h4>🔍 Transparency</h4><p>Full GRN-level audit trail on every rebate calculation. Finance drills down to each invoice line in real time.</p></div>
+      <div class="card"><h4>⚙️ Control</h4><p>Buying and Finance configure, approve, and run rebates independently — no vendor support tickets needed.</p></div>
+    </div>
+    <table><thead><tr><th>Role</th><th>Team</th><th>Responsibility</th></tr></thead><tbody>
+      <tr><td><strong>Business Owner</strong></td><td>Buying / Merchandising</td><td>Agreement creation, target setting, approval</td></tr>
+      <tr><td><strong>Finance Lead</strong></td><td>Finance / AP</td><td>Settlement approval, SAP posting verification</td></tr>
+      <tr><td><strong>Technical Lead</strong></td><td>IT / Data Engineering</td><td>Databricks pipeline development, SAP integration</td></tr>
+      <tr><td><strong>SAP Lead</strong></td><td>SAP Team</td><td>Settlement posting, master data alignment</td></tr>
+      <tr><td><strong>External</strong></td><td>Vendors</td><td>Agreement acknowledgement, claim visibility</td></tr>
+    </tbody></table>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">02</div><h2>Scope</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <div class="sgrid">
+      <div class="sbox"><div class="sbh pu">🛒 Purchase-Based Rebates</div>
+        <div class="si">Off-Invoice MAP / Non-MAP / Retro (ZC01–ZC03)</div>
+        <div class="si">Target Incentive – Volume / Growth / Weight / Qty / Lumpsum (ZTI1–ZTI5)</div>
+        <div class="si">Price Protection – Digital / Electronics (ZPP1)</div>
+        <div class="si">New Store Opening Rebate (ZNS1)</div>
+        <div class="si">Store Display Rebate (ZSD1)</div>
+        <div class="si">Late Delivery Penalty (ZLD1)</div>
+      </div>
+      <div class="sbox"><div class="sbh sa">📊 Sales-Based Rebates</div>
+        <div class="si">Off-Invoice Vendor Rebate on Sales (ZCB1)</div>
+        <div class="si">Target Incentive on Sales – Volume / Growth / Lumpsum (ZCB2)</div>
+        <div class="si">Minimum Sales Guarantee – Store / Cluster (ZCB3)</div>
+        <div class="si">Sales or Return – SOR / Outright (ZC11)</div>
+        <div class="si">Generic Rebates (ZC12)</div>
+        <div class="si">Vendor Claim Visibility Portal (Phase 2)</div>
+      </div>
+    </div>
+    <div class="ibox warn" style="margin-top:11px"><p><strong>Out of Scope:</strong> SAP core FI/MM config, Vendor Master management, changes to PO/GRN process, SAP FI/SD base config, Customer Master management.</p></div>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">03</div><h2>Agreement Types &amp; Calculation Logic (All 17)</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <table><thead><tr><th>Code</th><th>Agreement Type</th><th>Category</th><th>Basis</th><th>Calculation Formula</th></tr></thead><tbody>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZC01</td><td>Off-Invoice – MAP</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>% or INR/qty; reduces Moving Average Price in SAP</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZC02</td><td>Off-Invoice – Non-MAP</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>% or INR/qty; treated as income; no MAP adjustment</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZC03</td><td>Off-Invoice – Retro</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>Post-dated; applies retroactively to all qualifying GRNs in window</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZCB1</td><td>Off-Invoice Vendor Rebate on Sales</td><td><span class="b b-pu">Sales</span></td><td>Sales</td><td>X% on Sales (MRP/Net Value) or INR per sold unit</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZCB2</td><td>Target Incentive on Sales</td><td><span class="b b-pu">Sales</span></td><td>Sales</td><td>Slab % or fixed INR on achieved sales; Volume/Growth/Qty/Lumpsum</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZCB3</td><td>Minimum Sales Guarantee</td><td><span class="b b-pu">Sales</span></td><td>Sales</td><td>(GMROF × Display Area) – (Sales Achieved × Actual Margin%)</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZC11</td><td>Sales or Return (SOR)</td><td><span class="b b-pu">Sales</span></td><td>Sales</td><td>{(MRP–Tax–Margin)–(NetPrice–Tax–Margin)} × Vendor Share%; Outright: Discount × Vendor Share%</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZC12</td><td>Generic Rebate</td><td><span class="b b-pu">Sales</span></td><td>Sales</td><td>Volume % basis or interval % on sales value</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZTI1</td><td>Target Incentive – Volume</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>Slab % or fixed INR on total purchase value in period</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZTI2</td><td>Target Incentive – Growth</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>YoY % growth → slab % or fixed INR per achieved slab</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZTI3</td><td>Target Incentive – Weight</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>Rate/kg or % per slab on total GRN weight</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZTI4</td><td>Target Incentive – Quantity</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>Rate/unit or % per slab on total GRN units received</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZTI5</td><td>Target Incentive – Lumpsum</td><td><span class="b b-gr">Purchase</span></td><td>PO/GRN</td><td>One-time lumpsum on period-end or defined condition</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZPP1</td><td>Price Protection</td><td><span class="b b-gr">Purchase</span></td><td>Price Chg</td><td>(Old Price – New Price) × (WH Stock + Store Stock + SIT on price drop date)</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZNS1</td><td>New Store Opening</td><td><span class="b b-gr">Purchase</span></td><td>GRN Event</td><td>Auto-trigger on first GRN for vendor in new store</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZSD1</td><td>Store Display</td><td><span class="b b-gr">Purchase</span></td><td>Display Period</td><td>Fee per article per store per display period</td></tr>
+      <tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">ZLD1</td><td>Late Delivery Penalty</td><td><span class="b b-gr">Purchase</span></td><td>PO Delivery</td><td>Slab % on Invoice Value × days late (GRN – PO delivery date)</td></tr>
+    </tbody></table>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">04</div><h2>Functional Requirements</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <table><thead><tr><th>FR ID</th><th>Feature</th><th>Requirement</th><th>Details</th></tr></thead><tbody>
+      <tr><td><span class="b b-bl">FR-01</span></td><td>Agreement Lifecycle</td><td>Create / Edit / Version / Deactivate</td><td>All 17 types; slab config; full change history; auto-expire on end date</td></tr>
+      <tr><td><span class="b b-bl">FR-02</span></td><td>Calculation Engine</td><td>Databricks batch &amp; event-triggered runs</td><td>Nightly / manual / incremental (Delta CDC) / period-end full recalc</td></tr>
+      <tr><td><span class="b b-bl">FR-03</span></td><td>Accrual Management</td><td>Periodic accruals + SAP FI posting + auto-reversal</td><td>Daily/weekly/monthly; Dr Rebate Accrual Exp / Cr Rebate Accrual Liability</td></tr>
+      <tr><td><span class="b b-bl">FR-04</span></td><td>Approval Workflow</td><td>Multi-level approval before SAP posting</td><td>Buyer → Finance → CFO above threshold; all approvals timestamped</td></tr>
+      <tr><td><span class="b b-bl">FR-05</span></td><td>SAP Settlement</td><td>BAPI / IDoc settlement posting</td><td>Credit Memo / Debit Note; MAP update for ZC01; SAP doc number callback</td></tr>
+      <tr><td><span class="b b-bl">FR-06</span></td><td>Vendor Portal</td><td>Read-only Phase 1; disputes Phase 2</td><td>GRN-level detail; PDF statement; SSO/OTP login; vendor data isolation</td></tr>
+      <tr><td><span class="b b-bl">FR-07</span></td><td>Calculation Report</td><td>Replaces SRM vendor report</td><td>Per agreement per period; GRN line detail; slab applied; rebate per line</td></tr>
+      <tr><td><span class="b b-bl">FR-08</span></td><td>Dashboard</td><td>Executive KPI + pipeline view</td><td>By type/status/vendor; drill-down to GRN; accrual vs actual reconciliation</td></tr>
+    </tbody></table>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">05</div><h2>Technical Architecture &amp; SAP Integration</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <table style="margin-bottom:16px"><thead><tr><th>Interface</th><th>Method</th><th>Direction</th><th>Frequency</th></tr></thead><tbody>
+      <tr><td>GRN Data Extraction</td><td>SAP OData / Delta Queue</td><td>SAP → Databricks</td><td>Real-time</td></tr>
+      <tr><td>PO Data Extraction</td><td>SAP OData / RFC</td><td>SAP → Databricks</td><td>Real-time</td></tr>
+      <tr><td>Inventory &amp; SIT Data</td><td>SAP BW Extractors</td><td>SAP → Databricks</td><td>Daily batch</td></tr>
+      <tr><td>Vendor Master Sync</td><td>RFC / OData</td><td>SAP → TOT Portal</td><td>Daily batch</td></tr>
+      <tr><td>MAP Update (ZC01)</td><td>BAPI_MATERIAL_SAVE_DATA / MR21</td><td>Databricks → SAP</td><td>Per GRN event</td></tr>
+      <tr><td>Accrual Posting</td><td>BAPI_ACC_DOCUMENT_POST</td><td>TOT Portal → SAP FI</td><td>Configurable</td></tr>
+      <tr><td>Settlement – Credit/Debit Memo</td><td>BAPI_ACC_DOCUMENT_POST / IDoc</td><td>TOT Portal → SAP FI</td><td>On approval</td></tr>
+      <tr><td>Settlement Confirmation</td><td>SAP doc number callback</td><td>SAP → TOT Portal</td><td>On posting</td></tr>
+    </tbody></table>
+    <div class="fstep"><div class="fn">1</div><div class="fc"><h4>GRN Posted in SAP</h4><p>Event via OData change pointer / Delta Queue</p></div><span class="fsys">SAP MM</span></div>
+    <div class="fstep"><div class="fn">2</div><div class="fc"><h4>Bronze Ingestion</h4><p>Auto Loader → Bronze Delta table</p></div><span class="fsys">Databricks</span></div>
+    <div class="fstep"><div class="fn">3</div><div class="fc"><h4>Bronze → Silver</h4><p>DLT: cleanse, deduplicate, join GRN+PO+Vendor+Agreement</p></div><span class="fsys">DLT</span></div>
+    <div class="fstep"><div class="fn">4</div><div class="fc"><h4>Silver → Gold Calculation</h4><p>Workflow: rebate calc per type → settlement staging table</p></div><span class="fsys">Workflows</span></div>
+    <div class="fstep"><div class="fn">5</div><div class="fc"><h4>TOT Portal: Awaiting Approval</h4><p>Portal reads Gold; status updated; notification sent</p></div><span class="fsys">TOT Portal</span></div>
+    <div class="fstep"><div class="fn">6</div><div class="fc"><h4>Multi-Level Approval</h4><p>Buyer → Finance → CFO (above threshold)</p></div><span class="fsys">TOT Portal</span></div>
+    <div class="fstep"><div class="fn">7</div><div class="fc"><h4>SAP Settlement Posting</h4><p>Credit / Debit Memo via BAPI / IDoc</p></div><span class="fsys">SAP FI</span></div>
+    <div class="fstep"><div class="fn">8</div><div class="fc"><h4>Confirmation + Accrual Reversal</h4><p>FI doc returned; accrual reversed; status → Posted to SAP</p></div><span class="fsys">SAP FI</span></div>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">06</div><h2>Non-Functional Requirements</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <div class="nfrgrid">
+      <div class="nfri"><div class="nid">NFR-01 · Performance</div><h4>Calculation SLA</h4><p>Full-month rebates complete within 2 hours on Databricks.</p></div>
+      <div class="nfri"><div class="nid">NFR-02 · Availability</div><h4>Portal Uptime</h4><p>99.5% uptime during business hours (8AM–8PM IST).</p></div>
+      <div class="nfri"><div class="nid">NFR-03 · Scalability</div><h4>Volume</h4><p>10,000+ active agreements; 50M+ GRN lines per year.</p></div>
+      <div class="nfri"><div class="nid">NFR-04 · Security</div><h4>RBAC &amp; Isolation</h4><p>Unity Catalog RBAC; vendor data isolation; full audit logging.</p></div>
+      <div class="nfri"><div class="nid">NFR-05 · Retention</div><h4>7-Year Data</h4><p>Minimum 7 years for statutory compliance; Delta Lake archival.</p></div>
+      <div class="nfri"><div class="nid">NFR-06 · SAP SLA</div><h4>Settlement Speed</h4><p>Approved settlements posted to SAP within 4 business hours.</p></div>
+      <div class="nfri"><div class="nid">NFR-07 · Reconciliation</div><h4>Daily Recon</h4><p>Automated daily reconciliation between Databricks output and SAP.</p></div>
+      <div class="nfri"><div class="nid">NFR-08 · DR</div><h4>RTO / RPO</h4><p>RTO: 4 hours. RPO: 1 hour. Delta Lake replication enabled.</p></div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">07</div><h2>Migration Plan – Vistex Decommission</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <div class="tl">
+      <div class="tli"><div class="tld"></div><span class="tltag">Phase 1 – Discovery</span><h4>Map Existing Vistex Agreements</h4><p>Document all active types, calculation logic, integration points. Extract full data from Vistex. Owner: IT + Business.</p></div>
+      <div class="tli"><div class="tld"></div><span class="tltag">Phase 2 – Build</span><h4>Develop Databricks Pipelines &amp; TOT Portal</h4><p>Build Bronze/Silver/Gold pipelines. TOT Portal UI. SAP BAPI/IDoc integration. Unit testing all types. Owner: IT/Data Engg.</p></div>
+      <div class="tli"><div class="tld"></div><span class="tltag">Phase 3 – UAT</span><h4>Parallel Run &amp; Reconciliation</h4><p>Run Vistex + in-house in parallel for 1–2 settlement cycles. Reconcile. Fix discrepancies. Finance sign-off. Owner: IT+Finance+Business.</p></div>
+      <div class="tli"><div class="tld"></div><span class="tltag">Phase 4 – Cutover</span><h4>Migrate All Active Agreements</h4><p>Migrate to TOT Portal. Freeze new entries in Vistex. Hypercare support. Owner: IT + Business.</p></div>
+      <div class="tli"><div class="tld"></div><span class="tltag">Phase 5 – Decommission</span><h4>Shut Down Vistex</h4><p>Archive historical data. Handover to internal support. Post go-live review. Owner: IT.</p></div>
+    </div>
+    <div class="ibox ok"><p><strong>Hard Gate:</strong> Vistex decommission is blocked until Finance and Business formally sign off on UAT completion. No exceptions.</p></div>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">08</div><h2>Risks &amp; Open Questions</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <table style="margin-bottom:16px"><thead><tr><th>Risk</th><th>Likelihood</th><th>Impact</th><th>Mitigation</th></tr></thead><tbody>
+      <tr><td>Data mismatch between Databricks and SAP</td><td><span class="b b-or">Medium</span></td><td><span class="b b-re">High</span></td><td>Mandatory parallel run; automated daily reconciliation</td></tr>
+      <tr><td>Incomplete SAP data extraction → missed rebates</td><td><span class="b b-or">Medium</span></td><td><span class="b b-re">High</span></td><td>Completeness checks; delta validation; alerting in Databricks</td></tr>
+      <tr><td>Vistex decommissioned before full UAT sign-off</td><td><span class="b b-gy">Low</span></td><td><span class="b b-re">High</span></td><td>Hard gate — decommission blocked until sign-off</td></tr>
+      <tr><td>SAP settlement posting failures</td><td><span class="b b-or">Medium</span></td><td><span class="b b-or">Medium</span></td><td>Retry with exponential backoff; finance notification</td></tr>
+      <tr><td>MAP update errors affecting inventory valuation</td><td><span class="b b-gy">Low</span></td><td><span class="b b-re">High</span></td><td>Dual validation: Databricks + SAP confirmation before MAP update</td></tr>
+    </tbody></table>
+    <table><thead><tr><th>#</th><th>Open Question</th><th>Owner</th><th>Status</th></tr></thead><tbody>
+      <tr><td><span class="b b-bl">OQ-01</span></td><td>MAP adjustments — real-time per GRN or nightly batch?</td><td>SAP Team</td><td><span class="b b-or">Open</span></td></tr>
+      <tr><td><span class="b b-bl">OQ-02</span></td><td>Preferred SAP settlement document type?</td><td>Finance</td><td><span class="b b-or">Open</span></td></tr>
+      <tr><td><span class="b b-bl">OQ-03</span></td><td>Vendor direct access to TOT Portal in Phase 1?</td><td>Business</td><td><span class="b b-or">Open</span></td></tr>
+      <tr><td><span class="b b-bl">OQ-04</span></td><td>Multi-currency rebate agreement requirement?</td><td>Finance</td><td><span class="b b-or">Open</span></td></tr>
+      <tr><td><span class="b b-bl">OQ-05</span></td><td>CFO approval threshold amount?</td><td>Finance</td><td><span class="b b-or">Open</span></td></tr>
+    </tbody></table>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sch" onclick="tog(this)"><div class="sn">09</div><h2>Sign-Off</h2><span class="chev">▼</span></div>
+  <div class="sb2">
+    <div class="ibox" style="margin-bottom:14px"><p>By signing below, the stakeholder confirms they have reviewed this BRD and agree to the scope, functional requirements, and migration approach described herein.</p></div>
+    <table><thead><tr><th>Role</th><th>Name</th><th>Signature</th><th>Date</th></tr></thead><tbody>
+      <tr><td><strong>Business Owner</strong><br><span style="font-size:10px;color:#94a3b8">Buying / Merchandising</span></td><td><div class="sline"></div></td><td><div class="sline"></div></td><td><div class="sline" style="min-width:80px"></div></td></tr>
+      <tr><td><strong>Finance Lead</strong><br><span style="font-size:10px;color:#94a3b8">Finance / AP</span></td><td><div class="sline"></div></td><td><div class="sline"></div></td><td><div class="sline" style="min-width:80px"></div></td></tr>
+      <tr><td><strong>IT Architect</strong><br><span style="font-size:10px;color:#94a3b8">IT / Data Engineering</span></td><td><div class="sline"></div></td><td><div class="sline"></div></td><td><div class="sline" style="min-width:80px"></div></td></tr>
+      <tr><td><strong>SAP Lead</strong><br><span style="font-size:10px;color:#94a3b8">SAP Team</span></td><td><div class="sline"></div></td><td><div class="sline"></div></td><td><div class="sline" style="min-width:80px"></div></td></tr>
+      <tr><td><strong>Data Engineering Lead</strong><br><span style="font-size:10px;color:#94a3b8">IT / Data Engineering</span></td><td><div class="sline"></div></td><td><div class="sline"></div></td><td><div class="sline" style="min-width:80px"></div></td></tr>
+    </tbody></table>
+  </div>
+</div>
+
+<div class="footer">TOT Portal – BRD v1.0 &nbsp;·&nbsp; CONFIDENTIAL – INTERNAL USE ONLY &nbsp;·&nbsp; © 2026</div>
+</div><!-- /p-brd -->
+
+
+<!-- ═══════════════════════════════════════
+     PAGE 2 – AGREEMENT LIST
+═══════════════════════════════════════ -->
+<div id="p-list" class="pg">
+  <div class="toolbar">
+    <input type="text" id="srch" placeholder="🔍 Search vendor, agreement ID or type..." oninput="filt()">
+    <select id="ftyp" onchange="filt()">
+      <option value="">All Types</option>
+      <option>Off-Invoice</option><option>Target Incentive</option><option>Price Protection</option>
+      <option>Minimum Sales</option><option>Sales or Return</option><option>New Store</option>
+      <option>Store Display</option><option>Late Delivery</option><option>Generic</option>
+    </select>
+    <select id="fstat" onchange="filt()">
+      <option value="">All Statuses</option><option>Active</option><option>Draft</option><option>Expired</option>
+    </select>
+    <button class="btn-new" onclick="goPg('p-create',document.querySelectorAll('.ntab')[2]);initCreate()">+ New Agreement</button>
+  </div>
+  <table class="atbl" id="atbl">
+    <thead><tr><th>Agr. ID</th><th>Vendor</th><th>Type</th><th>Code</th><th>Period</th><th>Status</th><th>Calc Status</th><th>Amount</th><th>Actions</th></tr></thead>
+    <tbody id="atbody"><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1001</td><td style="font-weight:600">Samsung India</td><td style="color:#64748b;font-size:11px">Off-Invoice – MAP</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZC01</td><td style="font-size:11px">Mar 2026</td><td><span class="b b-gr">Active</span></td><td><span class="b b-bl">Posted to SAP</span></td><td style="font-weight:600;font-size:11px">₹12.4L</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1001">View</button><button class="be" onclick="editA('AGR-1001')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1002</td><td style="font-weight:600">LG Electronics</td><td style="color:#64748b;font-size:11px">Off-Invoice – Non-MAP</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZC02</td><td style="font-size:11px">Mar 2026</td><td><span class="b b-gr">Active</span></td><td><span class="b b-bl">Posted to SAP</span></td><td style="font-weight:600;font-size:11px">₹3.8L</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1002">View</button><button class="be" onclick="editA('AGR-1002')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1003</td><td style="font-weight:600">Apple India</td><td style="color:#64748b;font-size:11px">Price Protection</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZPP1</td><td style="font-size:11px">Mar 2026</td><td><span class="b b-gr">Active</span></td><td><span class="b b-or">Awaiting Approval</span></td><td style="font-weight:600;font-size:11px">₹26.5L</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1003">View</button><button class="be" onclick="editA('AGR-1003')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1004</td><td style="font-weight:600">Whirlpool India</td><td style="color:#64748b;font-size:11px">Target Incentive – Growth</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZTI2</td><td style="font-size:11px">FY26</td><td><span class="b b-gr">Active</span></td><td><span class="b b-gr">Approved</span></td><td style="font-weight:600;font-size:11px">₹7.9L</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1004">View</button><button class="be" onclick="editA('AGR-1004')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1005</td><td style="font-weight:600">Bosch Ltd</td><td style="color:#64748b;font-size:11px">Late Delivery Penalty</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZLD1</td><td style="font-size:11px">Feb 2026</td><td><span class="b b-gr">Active</span></td><td><span class="b b-bl">Posted to SAP</span></td><td style="font-weight:600;font-size:11px">₹63,000</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1005">View</button><button class="be" onclick="editA('AGR-1005')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1006</td><td style="font-weight:600">Havells</td><td style="color:#64748b;font-size:11px">Off-Invoice – Non-MAP</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZC02</td><td style="font-size:11px">Mar 2026</td><td><span class="b b-gr">Active</span></td><td><span class="b b-re">Failed</span></td><td style="font-weight:600;font-size:11px">—</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1006">View</button><button class="be" onclick="editA('AGR-1006')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1007</td><td style="font-weight:600">Sony India</td><td style="color:#64748b;font-size:11px">Target Incentive – Volume</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZTI1</td><td style="font-size:11px">Q1 FY26</td><td><span class="b b-gr">Active</span></td><td><span class="b b-pu">Calculating</span></td><td style="font-weight:600;font-size:11px">—</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1007">View</button><button class="be" onclick="editA('AGR-1007')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1008</td><td style="font-weight:600">IFB Industries</td><td style="color:#64748b;font-size:11px">Minimum Sales Guarantee</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZCB3</td><td style="font-size:11px">Mar 2026</td><td><span class="b b-or">Draft</span></td><td><span class="b b-gy">Pending</span></td><td style="font-weight:600;font-size:11px">₹1.5L</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1008">View</button><button class="be" onclick="editA('AGR-1008')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1009</td><td style="font-weight:600">Godrej Appliances</td><td style="color:#64748b;font-size:11px">New Store Opening</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZNS1</td><td style="font-size:11px">Mar 2026</td><td><span class="b b-or">Draft</span></td><td><span class="b b-gy">Pending</span></td><td style="font-weight:600;font-size:11px">₹75,000</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1009">View</button><button class="be" onclick="editA('AGR-1009')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1010</td><td style="font-weight:600">Voltas</td><td style="color:#64748b;font-size:11px">Store Display</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZSD1</td><td style="font-size:11px">Q1 FY26</td><td><span class="b b-gr">Active</span></td><td><span class="b b-gr">Approved</span></td><td style="font-weight:600;font-size:11px">₹60,000</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1010">View</button><button class="be" onclick="editA('AGR-1010')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1011</td><td style="font-weight:600">Panasonic India</td><td style="color:#64748b;font-size:11px">Off-Invoice – Retro</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZC03</td><td style="font-size:11px">Jan-Feb 2026</td><td><span class="b b-gr">Active</span></td><td><span class="b b-or">Awaiting Approval</span></td><td style="font-weight:600;font-size:11px">₹4.2L</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1011">View</button><button class="be" onclick="editA('AGR-1011')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1012</td><td style="font-weight:600">Philips India</td><td style="color:#64748b;font-size:11px">Target Incentive – Growth</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZTI2</td><td style="font-size:11px">FY26</td><td><span class="b b-gr">Active</span></td><td><span class="b b-pu">Calculating</span></td><td style="font-weight:600;font-size:11px">—</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1012">View</button><button class="be" onclick="editA('AGR-1012')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1013</td><td style="font-weight:600">Blue Star</td><td style="color:#64748b;font-size:11px">Target Incentive – Weight</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZTI3</td><td style="font-size:11px">Q1 FY26</td><td><span class="b b-gr">Active</span></td><td><span class="b b-or">Awaiting Approval</span></td><td style="font-weight:600;font-size:11px">₹57,300</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1013">View</button><button class="be" onclick="editA('AGR-1013')">Change</button></td></tr><tr><td style="font-family:monospace;font-weight:700;color:#3b82f6">AGR-1014</td><td style="font-weight:600">Crompton</td><td style="color:#64748b;font-size:11px">Target Incentive – Qty</td><td style="font-family:monospace;font-size:10px;color:#94a3b8">ZTI4</td><td style="font-size:11px">Q1 FY26</td><td><span class="b b-gr">Active</span></td><td><span class="b b-pu">Calculating</span></td><td style="font-weight:600;font-size:11px">₹29,600</td><td><button class="bv" onclick="showToast('Viewing '+this.dataset.id);" data-id="AGR-1014">View</button><button class="be" onclick="editA('AGR-1014')">Change</button></td></tr></tbody>
+  </table>
+</div>
+
+
+<!-- ═══════════════════════════════════════
+     PAGE 3 – CREATE AGREEMENT
+═══════════════════════════════════════ -->
+<div id="p-create" class="pg">
+<div class="fpanel">
+  <div class="fphdr">
+    <div><h2>➕ Create New Agreement</h2><p>TOT Portal · Rebate Agreement Creation · Fields marked <span style="color:#f87171">*</span> are mandatory</p></div>
+    <div style="text-align:right"><div style="color:#64748b;font-size:10px">Agreement ID</div><div class="aid" id="new-id">AGR-AUTO</div></div>
+  </div>
+  <div class="steps">
+    <div class="step on" id="st1" onclick="goSt(1)"><div class="snum act" id="sn1">1</div><span class="slbl">Header &amp; Type</span></div>
+    <div class="step" id="st2" onclick="goSt(2)"><div class="snum pen" id="sn2">2</div><span class="slbl">Eligibility &amp; Scope</span></div>
+    <div class="step" id="st3" onclick="goSt(3)"><div class="snum pen" id="sn3">3</div><span class="slbl">Scheme Config</span></div>
+    <div class="step" id="st4" onclick="goSt(4)"><div class="snum pen" id="sn4">4</div><span class="slbl">Approvals &amp; Submit</span></div>
+  </div>
+  <div class="fbody">
+
+    <!-- Step 1 -->
+    <div id="sb1">
+      <div class="fsec-title">Agreement Header</div>
+      <div class="fg fg2" style="margin-bottom:14px">
+        <div class="ff"><label>Agreement Type <span class="req">*</span></label>
+          <select id="atype" onchange="onTC()">
+            <option value="">-- Select Agreement Type --</option>
+            <optgroup label="Purchase-Based">
+              <option value="ZC01">ZC01 – Off-Invoice (MAP Impact)</option>
+              <option value="ZC02">ZC02 – Off-Invoice (Non-MAP)</option>
+              <option value="ZC03">ZC03 – Off-Invoice (Retro)</option>
+              <option value="ZTI1">ZTI1 – Target Incentive – Volume</option>
+              <option value="ZTI2">ZTI2 – Target Incentive – Growth</option>
+              <option value="ZTI3">ZTI3 – Target Incentive – Weight</option>
+              <option value="ZTI4">ZTI4 – Target Incentive – Quantity</option>
+              <option value="ZTI5">ZTI5 – Target Incentive – Lumpsum</option>
+              <option value="ZPP1">ZPP1 – Price Protection</option>
+              <option value="ZNS1">ZNS1 – New Store Opening</option>
+              <option value="ZSD1">ZSD1 – Store Display</option>
+              <option value="ZLD1">ZLD1 – Late Delivery Penalty</option>
+            </optgroup>
+            <optgroup label="Sales-Based">
+              <option value="ZCB1">ZCB1 – Off-Invoice Vendor Rebate on Sales</option>
+              <option value="ZCB2">ZCB2 – Target Incentive on Sales</option>
+              <option value="ZCB3">ZCB3 – Minimum Sales Guarantee</option>
+              <option value="ZC11">ZC11 – Sales or Return (SOR)</option>
+              <option value="ZC12">ZC12 – Generic Rebate</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="ff"><label>Vendor Name / Code <span class="req">*</span></label><input type="text" id="ven" placeholder="e.g. Samsung India or V-10023"></div>
+        <div class="ff"><label>Agreement Period <span class="req">*</span></label>
+          <select id="aper"><option>Monthly</option><option>Quarterly</option><option>Financial Year</option><option>Custom</option></select>
+        </div>
+        <div class="ff"><label>Currency</label><select id="cur"><option>INR</option><option>USD</option><option>EUR</option></select></div>
+        <div class="ff"><label>Start Date <span class="req">*</span></label><input type="date" id="sd"></div>
+        <div class="ff"><label>End Date <span class="req">*</span></label><input type="date" id="ed"></div>
+      </div>
+      <div id="tinfobox" style="display:none" class="fbox"></div>
+      <div style="display:flex;justify-content:flex-end;margin-top:16px">
+        <button class="btn-new" onclick="goSt(2)">Next: Eligibility &amp; Scope →</button>
+      </div>
+    </div>
+
+    <!-- Step 2 -->
+    <div id="sb2" style="display:none">
+      <div class="fsec-title">Merchandise &amp; Location Eligibility</div>
+      <div class="fg fg2" style="margin-bottom:14px">
+        <div class="ff"><label>Objective (Basis Value) <span class="req">*</span></label>
+          <select id="obj"><option>MRP</option><option>MRP – Tax</option><option selected="">Net Value</option><option>Net Value + Tax</option></select>
+        </div>
+        <div class="ff"><label>Merchandise Hierarchy <span class="req">*</span></label>
+          <select id="mh"><option>Brand</option><option>Brand + Brick</option><option>Segment + Family + Break</option><option>Article</option></select>
+        </div>
+        <div class="ff"><label>Merchandise Value</label><input type="text" id="mv" placeholder="e.g. Samsung, Sony &gt;32&quot; LED TVs"></div>
+        <div class="ff"><label>Store Scope <span class="req">*</span></label>
+          <select id="ss"><option>Pan India</option><option>State Specific</option><option>City Specific</option><option>Store Specific</option></select>
+        </div>
+        <div class="ff"><label>Store / Location Values</label><input type="text" id="sv" placeholder="e.g. Maharashtra, Mumbai, Store-101"></div>
+        <div class="ff"><label>Exclusion – Location</label><input type="text" id="excl" placeholder="e.g. Exclude Delhi, Store-202"></div>
+        <div class="ff" style="grid-column:1/-1"><label>Exclusion – Articles</label>
+          <input type="text" id="exca" placeholder="e.g. SKU-12345, SKU-67890 (comma-separated)">
+          <div class="fhint">Articles excluded from rebate calculation even if within the merchandise hierarchy.</div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between">
+        <button class="btn-ca" onclick="goSt(1)">← Back</button>
+        <button class="btn-new" onclick="goSt(3)">Next: Scheme Config →</button>
+      </div>
+    </div>
+
+    <!-- Step 3 -->
+    <div id="sb3" style="display:none">
+      <div class="fsec-title">Scheme Configuration</div>
+      <div id="sca"><p style="color:#94a3b8;font-size:12px">← Please select an Agreement Type in Step 1 first.</p></div>
+      <div style="display:flex;justify-content:space-between;margin-top:16px">
+        <button class="btn-ca" onclick="goSt(2)">← Back</button>
+        <button class="btn-new" onclick="goSt(4)">Next: Review &amp; Submit →</button>
+      </div>
+    </div>
+
+    <!-- Step 4 -->
+    <div id="sb4" style="display:none">
+      <div class="fsec-title">Approval Workflow</div>
+      <div class="apflow">
+        <div class="apn"><h4>🛒 Buyer</h4><p>Initial review</p></div>
+        <div class="apa">→</div>
+        <div class="apn"><h4>💼 Finance</h4><p>Commercial approval</p></div>
+        <div class="apa">→</div>
+        <div class="apn" style="border-color:#f59e0b;background:#fffbeb"><h4>👔 CFO</h4><p>Above threshold only</p></div>
+        <div class="apa">→</div>
+        <div class="apn" style="border-color:#10b981;background:#ecfdf5"><h4>✅ SAP Posting</h4><p>Auto on approval</p></div>
+      </div>
+      <div class="fsec-title" style="margin-top:18px">Settlement &amp; SAP Configuration</div>
+      <div class="fg fg3" style="margin-bottom:14px">
+        <div class="ff"><label>Settlement Document Type</label>
+          <select><option>Credit Memo</option><option>Debit Note</option><option>Special GL Entry</option></select>
+        </div>
+        <div class="ff"><label>Settlement Method</label>
+          <select><option>BAPI (Synchronous)</option><option>IDoc (Asynchronous)</option></select>
+        </div>
+        <div class="ff"><label>Calculation Trigger</label>
+          <select><option>Nightly Batch</option><option>Real-time (On GRN)</option><option>Manual</option><option>Period-End</option></select>
+        </div>
+        <div class="ff"><label>Accrual Frequency</label>
+          <select><option>Daily</option><option>Weekly</option><option>Monthly</option><option>None</option></select>
+        </div>
+        <div class="ff" id="mapf" style="display:none">
+          <div style="display:flex;align-items:center;gap:8px;padding:9px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:7px">
+            <input type="checkbox" id="mapchk" checked="" style="width:15px;height:15px;accent-color:#3b82f6">
+            <label for="mapchk" style="font-size:12px;color:#374151;cursor:pointer">MAP Impact – Adjust Moving Average Price on settlement</label>
+          </div>
+        </div>
+      </div>
+      <div class="fsec-title">Internal Notes</div>
+      <div class="ff" style="margin-bottom:16px"><textarea id="notes" rows="3" placeholder="Add notes for Finance / Approval team..."></textarea></div>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <button class="btn-ca" onclick="goSt(3)">← Back</button>
+        <div style="display:flex;gap:9px">
+          <button class="btn-dr" onclick="doSub('draft')">💾 Save as Draft</button>
+          <button class="btn-sb" onclick="doSub('submit')">🚀 Submit for Approval</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+</div><!-- /p-create -->
+
+
+<!-- ═══════════════════════════════════════
+     PAGE 4 – CHANGE AGREEMENT
+═══════════════════════════════════════ -->
+<div id="p-change" class="pg">
+  <div style="display:flex;gap:9px;margin-bottom:16px;align-items:center">
+    <input type="text" id="csrch" placeholder="🔍 Enter Agreement ID or Vendor name (e.g. AGR-1004 or Whirlpool)..." style="border:1px solid #e2e8f0;border-radius:7px;padding:9px 13px;font-size:12px;width:420px;outline:none">
+    <button class="btn-new" onclick="loadChg()">Load Agreement</button>
+  </div>
+  <div id="chgpanel" style="display:none">
+    <div class="fpanel">
+      <div class="fphdr">
+        <div><h2>✏️ Change Agreement</h2><p>All changes create a new version. Prior version archived. Change workflow triggered on submission.</p></div>
+        <div style="text-align:right">
+          <div style="color:#64748b;font-size:10px">Agreement</div>
+          <div class="aid" id="chgid">AGR-1004</div>
+          <div style="color:#f59e0b;font-size:10px;margin-top:2px">Version v1 → v2 on submit</div>
+        </div>
+      </div>
+      <div class="fbody">
+        <div class="ibox warn" style="margin-bottom:16px"><p><strong>Change Reason Required:</strong> You are modifying an active agreement. All changes will be versioned and routed through the approval workflow before taking effect.</p></div>
+        <div class="fg fg2" style="margin-bottom:18px">
+          <div class="ff"><label>Agreement ID</label><input type="text" id="cid" readonly="" style="background:#f8fafc;color:#64748b"></div>
+          <div class="ff"><label>Agreement Type</label><input type="text" id="ctype" readonly="" style="background:#f8fafc;color:#64748b"></div>
+          <div class="ff"><label>Vendor</label><input type="text" id="cven"></div>
+          <div class="ff"><label>Period</label><select id="cper"><option>Financial Year</option><option>Quarterly</option><option>Monthly</option></select></div>
+          <div class="ff"><label>Start Date</label><input type="date" id="csd"></div>
+          <div class="ff"><label>End Date</label><input type="date" id="ced"></div>
+        </div>
+
+        <div class="fsec-title">Slab Configuration (Edit)</div>
+        <div class="slabwrap">
+          <div class="slabhdr"><span id="slablbl">Slab Configuration</span><button class="btn-as" onclick="addCS()">+ Add Slab</button></div>
+          <div class="srow" style="font-size:10px;font-weight:700;color:#94a3b8;padding:7px 14px">
+            <span>#</span><span>From</span><span>To</span><span>Rate / %</span><span>Rate Type</span><span></span>
+          </div>
+          <div id="cslabs">
+            <div class="srow"><div class="snm">1</div><input value="0"><input value="5"><input value="1.5"><select><option>%</option><option>INR/Unit</option></select><button class="brm" onclick="this.closest('.srow').remove()">×</button></div>
+            <div class="srow"><div class="snm">2</div><input value="5"><input value="10"><input value="2.5"><select><option>%</option><option>INR/Unit</option></select><button class="brm" onclick="this.closest('.srow').remove()">×</button></div>
+            <div class="srow"><div class="snm">3</div><input value="10"><input value="999"><input value="4.0"><select><option>%</option><option>INR/Unit</option></select><button class="brm" onclick="this.closest('.srow').remove()">×</button></div>
+          </div>
+        </div>
+
+        <div class="fg fg2" style="margin-top:16px">
+          <div class="ff" style="grid-column:1/-1"><label>Change Reason <span class="req">*</span></label>
+            <textarea id="creason" rows="2" placeholder="Describe why this agreement is being changed (e.g. Annual renewal with revised growth targets)..."></textarea>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:9px;margin-top:14px">
+          <button class="btn-dr" onclick="showToast('✅ Changes saved as draft.')">💾 Save Draft</button>
+          <button class="btn-sb" onclick="showToast('✅ Change submitted for approval. Version v2 pending Finance review.')">🚀 Submit Change</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="chgempty" style="text-align:center;padding:60px;color:#94a3b8">
+    <div style="font-size:38px;margin-bottom:10px">🔍</div>
+    <p style="font-size:13px;font-weight:700;color:#64748b">Search for an agreement to change</p>
+    <p style="font-size:11px;margin-top:5px">Try: AGR-1001 to AGR-1014, or a vendor name like "Samsung", "Whirlpool"</p>
+  </div>
+</div><!-- /p-change -->
+
+
+<!-- ═══════════════════════════════════════
+     PAGE 5 – CHANGE LOG
+═══════════════════════════════════════ -->
+<div id="p-log" class="pg">
+  <h3 style="font-size:14px;font-weight:700;margin-bottom:14px">🕓 Agreement Change Log</h3>
+  <div style="background:#fff;border-radius:10px;border:1px solid #e2e8f0;overflow:hidden">
+    <div class="clrow"><div class="cldot g"></div><div class="clm"><strong>AGR-1001 · Samsung India · ZC01</strong><br><span>Agreement submitted for approval by Ravi Kumar (Buyer). Slab updated: 5% → 6% on purchases above ₹50L.</span></div><div class="clt">Mar 19 · 10:42 AM</div></div>
+    <div class="clrow"><div class="cldot b"></div><div class="clm"><strong>AGR-1003 · Apple India · ZPP1</strong><br><span>Price Protection created. Old Price ₹89,900 → New Price ₹84,900. Eligible stock: 312 units. Claim: ₹15.6L.</span></div><div class="clt">Mar 18 · 3:15 PM</div></div>
+    <div class="clrow"><div class="cldot g"></div><div class="clm"><strong>AGR-1004 · Whirlpool · ZTI2</strong><br><span>Growth Rebate approved by Finance (Priya Mehta). Posted to SAP. FI Doc: FI-88421.</span></div><div class="clt">Mar 17 · 5:00 PM</div></div>
+    <div class="clrow"><div class="cldot o"></div><div class="clm"><strong>AGR-1006 · Havells · ZC02</strong><br><span>Calculation run FAILED. Error: Missing GRN data for store-114. IT retry in progress.</span></div><div class="clt">Mar 16 · 8:00 AM</div></div>
+    <div class="clrow"><div class="cldot b"></div><div class="clm"><strong>AGR-1007 · IFB · ZCB3</strong><br><span>Minimum Sales Guarantee created as draft. GMROF ₹2,800. Display area: 180 sq ft. Pending Buyer review.</span></div><div class="clt">Mar 15 · 11:30 AM</div></div>
+    <div class="clrow"><div class="cldot g"></div><div class="clm"><strong>AGR-1005 · Bosch Ltd · ZLD1</strong><br><span>Late Delivery penalty posted to SAP. 12 days late on PO-5521. Penalty ₹63,000. FI Doc: FI-88399.</span></div><div class="clt">Mar 14 · 2:45 PM</div></div>
+    <div class="clrow"><div class="cldot b"></div><div class="clm"><strong>AGR-1002 · LG Electronics · ZC01</strong><br><span>Off-Invoice MAP renewed for Q1 FY27. End date extended to 30-Jun-2026. Version v2 now active.</span></div><div class="clt">Mar 13 · 9:10 AM</div></div>
+  </div>
+</div>
+
+<!-- TOAST -->
+<div id="toast"></div>
+
+<!-- ═══════════════ SCRIPTS ═══════════════ -->
+<script>
+// ── Data ──
+var DATA=[
+  {id:"AGR-1001",v:"Samsung India",t:"Off-Invoice – MAP",c:"ZC01",p:"Mar 2026",s:"Active",cs:"Posted to SAP",a:"₹12.4L"},
+  {id:"AGR-1002",v:"LG Electronics",t:"Off-Invoice – Non-MAP",c:"ZC02",p:"Mar 2026",s:"Active",cs:"Posted to SAP",a:"₹3.8L"},
+  {id:"AGR-1003",v:"Apple India",t:"Price Protection",c:"ZPP1",p:"Mar 2026",s:"Active",cs:"Awaiting Approval",a:"₹26.5L"},
+  {id:"AGR-1004",v:"Whirlpool India",t:"Target Incentive – Growth",c:"ZTI2",p:"FY26",s:"Active",cs:"Approved",a:"₹7.9L"},
+  {id:"AGR-1005",v:"Bosch Ltd",t:"Late Delivery Penalty",c:"ZLD1",p:"Feb 2026",s:"Active",cs:"Posted to SAP",a:"₹63,000"},
+  {id:"AGR-1006",v:"Havells",t:"Off-Invoice – Non-MAP",c:"ZC02",p:"Mar 2026",s:"Active",cs:"Failed",a:"—"},
+  {id:"AGR-1007",v:"Sony India",t:"Target Incentive – Volume",c:"ZTI1",p:"Q1 FY26",s:"Active",cs:"Calculating",a:"—"},
+  {id:"AGR-1008",v:"IFB Industries",t:"Minimum Sales Guarantee",c:"ZCB3",p:"Mar 2026",s:"Draft",cs:"Pending",a:"₹1.5L"},
+  {id:"AGR-1009",v:"Godrej Appliances",t:"New Store Opening",c:"ZNS1",p:"Mar 2026",s:"Draft",cs:"Pending",a:"₹75,000"},
+  {id:"AGR-1010",v:"Voltas",t:"Store Display",c:"ZSD1",p:"Q1 FY26",s:"Active",cs:"Approved",a:"₹60,000"},
+  {id:"AGR-1011",v:"Panasonic India",t:"Off-Invoice – Retro",c:"ZC03",p:"Jan-Feb 2026",s:"Active",cs:"Awaiting Approval",a:"₹4.2L"},
+  {id:"AGR-1012",v:"Philips India",t:"Target Incentive – Growth",c:"ZTI2",p:"FY26",s:"Active",cs:"Calculating",a:"—"},
+  {id:"AGR-1013",v:"Blue Star",t:"Target Incentive – Weight",c:"ZTI3",p:"Q1 FY26",s:"Active",cs:"Awaiting Approval",a:"₹57,300"},
+  {id:"AGR-1014",v:"Crompton",t:"Target Incentive – Qty",c:"ZTI4",p:"Q1 FY26",s:"Active",cs:"Calculating",a:"₹29,600"}
+];
+
+var CC={"Posted to SAP":"b-bl","Approved":"b-gr","Awaiting Approval":"b-or","Calculating":"b-pu","Pending":"b-gy","Failed":"b-re"};
+var SC={"Active":"b-gr","Draft":"-or","Expired":"b-gy"};
+
+function sBadge(s){var m={"Active":"b-gr","Draft":"b-or","Expired":"b-gy"};return '<span class="b '+(m[s]||"b-gy")+'">'+s+'</span>';}
+function cBadge(s){return '<span class="b '+(CC[s]||"b-gy")+'">'+s+'</span>';}
+
+function renderList(d){
+  var h="";
+  d.forEach(function(a){
+    h+='<tr>'
+      +'<td style="font-family:monospace;font-weight:700;color:#3b82f6">'+a.id+'</td>'
+      +'<td style="font-weight:600">'+a.v+'</td>'
+      +'<td style="color:#64748b;font-size:11px">'+a.t+'</td>'
+      +'<td style="font-family:monospace;font-size:10px;color:#94a3b8">'+a.c+'</td>'
+      +'<td style="font-size:11px">'+a.p+'</td>'
+      +'<td>'+sBadge(a.s)+'</td>'
+      +'<td>'+cBadge(a.cs)+'</td>'
+      +'<td style="font-weight:600;font-size:11px">'+a.a+'</td>'
+      +'<td><button class="bv" onclick="showToast(\'Viewing \'+this.dataset.id);" data-id="'+a.id+'">View</button>'
+      +'<button class="be" onclick="editA(\''+a.id+'\')">Change</button></td>'
+      +'</tr>';
+  });
+  document.getElementById("atbody").innerHTML=h;
+}
+
+function filt(){
+  var s=document.getElementById("srch").value.toLowerCase();
+  var t=document.getElementById("ftyp").value.toLowerCase();
+  var st=document.getElementById("fstat").value;
+  var r=DATA.filter(function(a){
+    return (!s||a.v.toLowerCase().includes(s)||a.id.toLowerCase().includes(s)||a.t.toLowerCase().includes(s))
+      &&(!t||a.t.toLowerCase().includes(t))
+      &&(!st||a.s===st);
+  });
+  renderList(r);
+}
+
+function editA(id){
+  document.getElementById("csrch").value=id;
+  goPg("p-change",document.querySelectorAll(".ntab")[3]);
+  loadChg();
+}
+
+// ── Page navigation ──
+function goPg(id,tabEl){
+  document.querySelectorAll(".pg").forEach(function(p){p.classList.remove("on")});
+  document.getElementById(id).classList.add("on");
+  document.querySelectorAll(".ntab").forEach(function(t){t.classList.remove("on")});
+  if(tabEl) tabEl.classList.add("on");
+}
+
+// ── BRD accordion ──
+function tog(hdr){
+  hdr.classList.toggle("op");
+  hdr.nextElementSibling.classList.toggle("op");
+}
+
+// ── Steps ──
+function goSt(n){
+  for(var i=1;i<=4;i++){
+    document.getElementById("sb"+i).style.display=i===n?"block":"none";
+    var sn=document.getElementById("sn"+i);
+    var si=document.getElementById("st"+i);
+    si.classList.remove("on");
+    if(i<n){sn.className="snum don";sn.textContent="✓";}
+    else if(i===n){sn.className="snum act";sn.textContent=i;si.classList.add("on");}
+    else{sn.className="snum pen";sn.textContent=i;}
+  }
+  if(n===3) buildScheme();
+  if(n===4){
+    var c=document.getElementById("atype").value;
+    document.getElementById("mapf").style.display=(c==="ZC01"||c==="ZC03")?"block":"none";
+  }
+}
+
+// ── Type info ──
+var TINFO={
+  ZC01:"Off-Invoice MAP: % or INR/qty deducted from purchase invoice. Reduces Moving Average Price in SAP material master.",
+  ZC02:"Off-Invoice Non-MAP: % or INR/qty deducted. Treated as income — no MAP adjustment.",
+  ZC03:"Retro Off-Invoice: Agreement post-dated; applies retroactively to all qualifying GRNs in the window.",
+  ZCB1:"Off-Invoice on Sales: X% on Sales (MRP/MRP-Tax/Net Value/Net Value+Tax) or INR per sold unit.",
+  ZCB2:"Target Incentive on Sales: Slab-based % or fixed INR on achieved sales. Sub-types: Volume, Growth, Qty, Lumpsum.",
+  ZCB3:"Minimum Sales Guarantee: Rebate = (GMROF × Total Display Area) – (Sales Achieved × Actual Margin %).",
+  ZC11:"Sales or Return: SOR = {(MRP–Tax–Margin)–(Net Price–Tax–Margin)} × Vendor Share%. Outright = Discount × Vendor Share%.",
+  ZC12:"Generic Rebate: Volume % basis or interval % on sales value. ZC12.",
+  ZTI1:"Target Incentive Volume: Slab % or fixed INR on total purchase value achieved in period.",
+  ZTI2:"Target Incentive Growth: YoY % growth → slab % or fixed INR payout per achieved slab.",
+  ZTI3:"Target Incentive Weight: Rate/kg or % per slab on total GRN weight.",
+  ZTI4:"Target Incentive Quantity: Rate/unit or % per slab on total GRN units received.",
+  ZTI5:"Target Incentive Lumpsum: One-time lumpsum triggered on period-end or defined volume condition.",
+  ZPP1:"Price Protection: Claim = (Old Price – New Price) × (WH Stock + Store Stock + SIT on price drop date). Digital/Electronics.",
+  ZNS1:"New Store Opening: Fixed rebate auto-triggered on first GRN posted for this vendor in a new store.",
+  ZSD1:"Store Display: Configured fee per article per store per display period.",
+  ZLD1:"Late Delivery Penalty: Slab % on Invoice Value. Days late = GRN date – PO scheduled delivery date."
+};
+
+function onTC(){
+  var c=document.getElementById("atype").value;
+  var b=document.getElementById("tinfobox");
+  if(TINFO[c]){b.textContent="ℹ️ "+TINFO[c];b.style.display="block";}
+  else b.style.display="none";
+}
+
+// ── Build scheme config ──
+var SLABS=['ZC01','ZC02','ZC03','ZCB1','ZCB2','ZTI1','ZTI2','ZTI3','ZTI4','ZC12','ZLD1'];
+var SLABTTL={ZC01:'Off-Invoice Slabs (Purchase Value → Rate)',ZC02:'Off-Invoice Slabs (Purchase Value → Rate)',
+  ZC03:'Retro Slabs',ZCB1:'Sales Rebate Slabs',ZCB2:'Sales Target Incentive Slabs',
+  ZTI1:'Volume Slabs (Purchase Value → Rebate)',ZTI2:'Growth Slabs (YoY % Growth → Rebate)',
+  ZTI3:'Weight Slabs (Total kg → Rate/kg)',ZTI4:'Quantity Slabs (Total Units → Rate/unit)',
+  ZC12:'Generic Rebate Slabs',ZLD1:'Late Delivery Penalty Slabs (Days Late → Penalty %)'};
+
+function buildScheme(){
+  var c=document.getElementById("atype").value;
+  var a=document.getElementById("sca");
+  if(!c){a.innerHTML='<p style="color:#94a3b8;font-size:12px">← Select Agreement Type in Step 1 first.</p>';return;}
+  var h="";
+  if(c==="ZPP1") h='<div class="fg fg2">'
+    +'<div class="ff"><label>Old Price (₹) <span class="req">*</span></label><input type="number" placeholder="e.g. 89900"/></div>'
+    +'<div class="ff"><label>New Price (₹) <span class="req">*</span></label><input type="number" placeholder="e.g. 84900"/></div>'
+    +'<div class="ff"><label>Price Drop Date <span class="req">*</span></label><input type="date"/></div>'
+    +'<div class="ff"><label>Eligible Stock (Units)</label><input placeholder="Auto-calc from SAP" readonly style="background:#f8fafc"/></div>'
+    +'</div><div class="fbox">Claim = (Old Price – New Price) × (WH Stock + Store Stock + SIT on price drop date)</div>';
+  else if(c==="ZNS1") h='<div class="fg fg2">'
+    +'<div class="ff"><label>New Store Code <span class="req">*</span></label><input placeholder="e.g. STORE-NEW-2026"/></div>'
+    +'<div class="ff"><label>Rebate Amount (₹) <span class="req">*</span></label><input type="number" placeholder="e.g. 75000"/></div>'
+    +'</div><div class="fbox">Trigger: First GRN for this Vendor in the specified new store → auto-creates rebate claim.</div>';
+  else if(c==="ZSD1") h='<div class="fg fg3">'
+    +'<div class="ff"><label>Display Fee per Article (₹) <span class="req">*</span></label><input type="number" placeholder="e.g. 5000"/></div>'
+    +'<div class="ff"><label>Store</label><input placeholder="Store code or All"/></div>'
+    +'<div class="ff"><label>Display Period</label><select><option>Monthly</option><option>Quarterly</option></select></div>'
+    +'</div><div class="fbox">Claim = Display Fee × Articles × Stores × Period. Validated against GRN in Databricks.</div>';
+  else if(c==="ZCB3") h='<div class="fg fg2">'
+    +'<div class="ff"><label>GMROF (₹/sq ft) <span class="req">*</span></label><input type="number" placeholder="e.g. 2800"/></div>'
+    +'<div class="ff"><label>Total Display Area (sq ft) <span class="req">*</span></label><input type="number" placeholder="e.g. 180"/></div>'
+    +'<div class="ff"><label>Standard Margin %</label><input type="number" placeholder="e.g. 18"/></div>'
+    +'<div class="ff"><label>Calculation Basis</label><select><option>Standard Margin</option><option>Actual Margin</option><option>GMROF</option></select></div>'
+    +'<div class="ff"><label>Scope</label><select><option>Store Level</option><option>Cluster Level</option><option>Chain Level</option></select></div>'
+    +'</div><div class="fbox">Rebate = (GMROF × Total Display Area) – (Sales Achieved × Actual Margin%) | Monthly</div>';
+  else if(c==="ZC11") h='<div class="fg fg2">'
+    +'<div class="ff"><label>SOR Type <span class="req">*</span></label><select><option>SOR (Consignment)</option><option>Outright</option></select></div>'
+    +'<div class="ff"><label>Vendor Share % <span class="req">*</span></label><input type="number" placeholder="e.g. 50"/></div>'
+    +'<div class="ff"><label>Discount % to Customer</label><input type="number" placeholder="e.g. 10"/></div>'
+    +'<div class="ff"><label>Coverage Period</label><select><option>On Sales Price Change Event</option><option>Monthly</option><option>Custom</option></select></div>'
+    +'</div><div class="fbox">SOR: {(MRP–Tax–Margin)–(Net Price–Tax–Margin)} × Vendor Share%  |  Outright: Discount × Vendor Share%</div>';
+  else if(c==="ZTI5") h='<div class="fg fg2">'
+    +'<div class="ff"><label>Lumpsum Amount (₹) <span class="req">*</span></label><input type="number" placeholder="e.g. 500000"/></div>'
+    +'<div class="ff"><label>Trigger Condition</label><select><option>Period-End</option><option>Volume Milestone</option><option>Both</option></select></div>'
+    +'<div class="ff"><label>Volume Milestone (₹)</label><input type="number" placeholder="e.g. 10000000"/></div>'
+    +'</div><div class="fbox">One-time lumpsum payout per vendor per period on meeting trigger condition.</div>';
+
+  if(SLABS.indexOf(c)>=0){
+    var ttl=SLABTTL[c]||"Slab Configuration";
+    h+='<div class="slabwrap" style="margin-top:12px">'
+      +'<div class="slabhdr"><span>'+ttl+'</span><button class="btn-as" onclick="addSlab()">+ Add Slab</button></div>'
+      +'<div class="srow" style="font-size:10px;font-weight:700;color:#94a3b8;padding:7px 14px"><span>#</span><span>From</span><span>To</span><span>Rate / %</span><span>Type</span><span></span></div>'
+      +'<div id="slabrows"><div class="srow"><div class="snm">1</div><input placeholder="0"/><input placeholder="e.g. 1000000"/><input placeholder="e.g. 2"/>'
+      +'<select><option>%</option><option>INR/Unit</option><option>INR/Kg</option><option>Lumpsum</option></select>'
+      +'<button class="brm" onclick="this.closest(\'.srow\').remove();renumSlabs()">×</button></div></div></div>';
+  }
+
+  if(!h) h='<div class="ibox"><p>No additional scheme configuration required. Proceed to Step 4.</p></div>';
+  a.innerHTML=h;
+}
+
+function addSlab(){
+  var r=document.getElementById("slabrows");
+  if(!r) return;
+  var n=r.children.length+1;
+  var d=document.createElement("div");
+  d.className="srow";
+  d.innerHTML='<div class="snm">'+n+'</div><input placeholder="From"/><input placeholder="To"/><input placeholder="Rate"/>'
+    +'<select><option>%</option><option>INR/Unit</option><option>INR/Kg</option><option>Lumpsum</option></select>'
+    +'<button class="brm" onclick="this.closest(\'.srow\').remove();renumSlabs()">×</button>';
+  r.appendChild(d);
+}
+function renumSlabs(){
+  var rows=document.querySelectorAll("#slabrows .srow");
+  rows.forEach(function(r,i){var n=r.querySelector(".snm");if(n)n.textContent=i+1;});
+}
+function addCS(){
+  var r=document.getElementById("cslabs");
+  var n=r.children.length+1;
+  var d=document.createElement("div");d.className="srow";
+  d.innerHTML='<div class="snm">'+n+'</div><input/><input/><input/><select><option>%</option><option>INR/Unit</option></select><button class="brm" onclick="this.closest(\'.srow\').remove()">×</button>';
+  r.appendChild(d);
+}
+
+function initCreate(){
+  var id="AGR-"+(1000+Math.floor(Math.random()*9000));
+  document.getElementById("new-id").textContent=id;
+  goSt(1);
+}
+
+function doSub(mode){
+  var t=document.getElementById("atype").value;
+  var v=document.getElementById("ven").value;
+  if(!t){showToast("⚠️ Please select an Agreement Type.");return;}
+  if(!v){showToast("⚠️ Please enter Vendor Name / Code.");return;}
+  var msg=mode==="draft"?"✅ Agreement saved as Draft.":"✅ Agreement submitted for Buyer approval. Status: Awaiting Approval.";
+  showToast(msg);
+  if(mode!=="draft") setTimeout(function(){goPg("p-list",document.querySelectorAll(".ntab")[1]);renderList(DATA);},1000);
+}
+
+// ── Change page ──
+function loadChg(){
+  var s=document.getElementById("csrch").value.trim().toLowerCase();
+  var f=DATA.find(function(a){return a.id.toLowerCase()===s||a.v.toLowerCase().includes(s);});
+  if(f){
+    document.getElementById("chgid").textContent=f.id;
+    document.getElementById("cid").value=f.id;
+    document.getElementById("ctype").value=f.c+" – "+f.t;
+    document.getElementById("cven").value=f.v;
+    document.getElementById("csd").value="2026-04-01";
+    document.getElementById("ced").value="2027-03-31";
+    document.getElementById("chgpanel").style.display="block";
+    document.getElementById("chgempty").style.display="none";
+  } else {
+    showToast("⚠️ Not found. Try AGR-1001 to AGR-1014 or vendor name.");
+  }
+}
+
+// ── Toast ──
+function showToast(msg){
+  var el=document.getElementById("toast");
+  el.textContent=msg;el.style.display="block";
+  setTimeout(function(){el.style.display="none";},3000);
+}
+
+// ── Download ── (self-contained: captures current page HTML)
+function dlFile(){
+  try{
+    var html="<!DOCTYPE html>\n"+document.documentElement.outerHTML;
+    var blob=new Blob([html],{type:"text/html;charset=utf-8"});
+    var url=URL.createObjectURL(blob);
+    var a=document.createElement("a");
+    a.href=url;a.download="TOT-Portal-BRD-v1.0.html";
+    document.body.appendChild(a);a.click();
+    setTimeout(function(){document.body.removeChild(a);URL.revokeObjectURL(url);},500);
+  }catch(e){
+    window.print();
+  }
+}
+
+// ── Init ──
+renderList(DATA);
+</script>
+
+
+</body></html>
